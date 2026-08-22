@@ -1,0 +1,290 @@
+import Foundation
+
+/// Main module coordinator for account-credentials.
+actor AccountCredentials {
+    private var _currentId: String?
+    private var accounts: [Account]
+    private let keychainAccess: KeychainAccessActor
+    private let secretStore: AccountSecretStore
+    private let profileProbe = ProfileProbe()
+
+    init(
+        keychainAccess: KeychainAccessActor = KeychainAccessActor(),
+        secretStore: AccountSecretStore = AccountSecretStore()
+    ) {
+        self.accounts = []
+        self.keychainAccess = keychainAccess
+        self.secretStore = secretStore
+    }
+
+    // MARK: - Initialization
+
+    func initialize() async throws {
+        let file = try readVaultFile()
+        _currentId = file.currentId
+        accounts = file.accounts
+    }
+
+    // MARK: - §1.1 Account list and current account
+
+    func currentAccount() -> Account? {
+        guard let cid = _currentId else { return nil }
+        return accounts.first { $0.accountId == cid }
+    }
+
+    func listAccounts() -> [Account] {
+        accounts.sorted { $0.importedAt > $1.importedAt }
+    }
+
+    func currentId() -> String? {
+        _currentId
+    }
+
+    /// 校正 `_currentId` 跟 Claude Code 官方 Keychain item 的实际状态是否还对得上。
+    ///
+    /// 用户可能绕开这个 app，直接在 Claude Code 里 `logout`、或者直接切到**另一个
+    /// 已经导入过的账号**——官方 item 要么变空、要么变成别的账号的 token，
+    /// 而 `_currentId` 还停在原地，继续显示"当前账号是 X"就是在撒谎。
+    /// 只做本地 Keychain 读比对，零网络请求。调用点：app 启动、每次展开菜单/
+    /// 打开账号管理窗口前（详见 AppCoordinator）。
+    ///
+    /// **比对的是 refreshToken，不是 accessToken**（真机踩过的坑）：access_token 是短命的，
+    /// Claude Code 自己用的时候会静默刷新它自己那份，跟账号有没有变、有没有登出完全无关——
+    /// 早期版本比对 accessToken，结果被这种正常的后台刷新触发误判，把仍在正常工作、
+    /// 用量还在实时更新的当前账号错误置空。refresh_token 生命周期以「天」计（观察到约
+    /// 27 天），不会随每次 access_token 刷新而变，才是判断"是不是同一次登录会话"的稳定依据。
+    ///
+    /// 三种结果：
+    /// 1. 跟 `_currentId` 记的账号 refresh_token 一致 → 什么都不用变，顺带同步一下可能刷新过的 access_token。
+    /// 2. 跟库里**另一个**已导入账号的 refresh_token 一致 → 说明用户直接在 Claude Code 里
+    ///    切到了那个账号，不是通过本 app 的 Switch 按钮——**自动把 `_currentId` 挪过去**，
+    ///    不用重新导入，也不用用户手动点 Switch 补状态。这是加第二个账号后最常见的场景：
+    ///    两个账号都导入过之后，直接在 Claude Code 里来回切，本 app 自己就能跟上。
+    /// 3. 两边都对不上（全新账号，或者 logout 了）→ 置空，提示用户手动「Import Current
+    ///    Session」——不自动发探测请求，导入新账号必须是用户主动触发的动作。
+    func reconcileCurrentAccount() async {
+        guard case .success(let live) = await keychainAccess.extractCurrentSession() else {
+            if _currentId != nil {
+                _currentId = nil
+                try? persistVault()
+            }
+            return
+        }
+        let liveRefresh = live.refreshToken
+
+        if let cid = _currentId, let stored = try? secretStore.read(accountId: cid), stored.refreshToken == liveRefresh {
+            resyncIfNeeded(accountId: cid, stored: stored, live: live)
+            return
+        }
+
+        if liveRefresh != nil, let match = accounts.first(where: { account in
+            (try? secretStore.read(accountId: account.accountId))?.refreshToken == liveRefresh
+        }) {
+            _currentId = match.accountId
+            try? persistVault()
+            if let stored = try? secretStore.read(accountId: match.accountId) {
+                resyncIfNeeded(accountId: match.accountId, stored: stored, live: live)
+            }
+            return
+        }
+
+        if _currentId != nil {
+            _currentId = nil
+            try? persistVault()
+        }
+    }
+
+    /// 同一个 refresh_token、但 access_token 不一样：大概率是 Claude Code 自己刷新过了。
+    /// 顺手把最新的整个原始 blob 同步进我们自己的仓库（原样整体覆盖，理由同
+    /// `AccountSecret.raw` 的注释——不摘字段重建），免得我们后面还拿着一份
+    /// 已经作废的旧 access_token 去查用量、白白吃一次 401 才被动发现要重新授权
+    /// （真机复现过：账号明明刚成功查过用量，却因为这个被标了 needsReauth）。
+    private func resyncIfNeeded(accountId: String, stored: AccountSecret, live: AccountSecret) {
+        guard stored.accessToken != live.accessToken else { return }
+
+        try? secretStore.write(accountId: accountId, raw: live.raw)
+
+        // accessToken(for:) 已经不再拿 needsReauth 当拦截查询的闸门了，但 UI 上还会
+        // 显示这个状态——既然刚确认 refresh_token 没变、access_token 也刚更新，
+        // 之前的 401 大概率就是拿着旧 token 查询触发的，清掉让展示态跟上真实情况。
+        if let idx = accounts.firstIndex(where: { $0.accountId == accountId }) {
+            accounts[idx].status.needsReauth = false
+            try? persistVault()
+        }
+    }
+
+    // MARK: - §1.2 Credential access (for usage-service)
+
+    /// `needsReauth` 不做拦截：不管这个标记是什么，都原样把当前存的 token 递出去。
+    ///
+    /// usage-service 现在不再发任何真实请求（见 UsageService.swift 头部注释），
+    /// 也就永远不会再有一次真实的 401 来判定"这个账号确实需要重新登录"——
+    /// `needsReauth` 因此只会被 `reconcileCurrentAccount`/`resyncIfNeeded` 在本地
+    /// 发现 Keychain 里的 token 变了时清掉，不会再被谁置上。留着这个字段是因为
+    /// 它仍然是 `AccountStatus` 里如实反映"最后一次已知状态"的一部分，只是现在
+    /// 永远不会主动去验证它是否仍然为真。
+    func accessToken(for accountId: String) -> String? {
+        try? secretStore.read(accountId: accountId).accessToken
+    }
+
+    // MARK: - §1.3 Import (for menu-ui)
+    //
+    // OAuth 带外导入（PKCE + loopback + 官方 client_id）已删除：
+    // 它需要同一次浏览器登录才能拿到凭据，与 importCurrentSession() 完全同源，
+    // 却多出「导入后 _currentId 与 Keychain 实际活跃账号不一致」的结构性 bug，
+    // 且贴近 PRODUCT.md「不模拟官方客户端」的边界。现在唯一入口是导入当前会话。
+
+    func importCurrentSession() async -> Result<Account, ImportError> {
+        let credentialResult = await keychainAccess.extractCurrentSession()
+
+        guard case .success(let secret) = credentialResult, let accessToken = secret.accessToken else {
+            return .failure(.probeFailed)
+        }
+
+        // 同一个 refresh_token、且身份早就确定过（probePending == false）：不再重新探测。
+        // account_id/email 是账号的稳定身份，一旦查到过就不会变——早期实现每次点
+        // 「Import Current Session」都无条件重新发一次 `/api/oauth/profile`，哪怕
+        // 探测的就是同一个已经认识的账号，等于每次重复导入都白问服务端一次。
+        // 现在真正做到「每个账号身份，进程生命周期内只问服务端一次」：重复导入
+        // 同一个已识别账号，只做本地凭据同步（跟 resyncIfNeeded 一样），零请求。
+        // probePending 仍为 true 的账号不做这个短路——上次大概率是探测失败/网络问题，
+        // 这次应该给它一次真正重试的机会，而不是永远卡在"没识别成功"。
+        if let known = accounts.first(where: { account in
+            !account.status.probePending
+                && (try? secretStore.read(accountId: account.accountId))?.refreshToken == secret.refreshToken
+        }) {
+            try? secretStore.write(accountId: known.accountId, raw: secret.raw)
+            _currentId = known.accountId
+            try? persistVault()
+            return .success(known)
+        }
+
+        let probed = await profileProbe.probeAll(accessToken: accessToken)
+        let resolved = resolveIdentity(probed: probed, accessToken: accessToken)
+        let accountId = resolved.accountId
+        let profile = probed.profile
+        let importStatus = resolved.status
+
+        // 原样整体保存官方 blob（含 rateLimitTier 等我们不认识的字段），
+        // 不摘取重建——理由见 AccountSecret.raw 注释。
+        do {
+            try secretStore.write(accountId: accountId, raw: secret.raw)
+        } catch {
+            return .failure(.secretStoreFailed)
+        }
+
+        let account = Account(
+            accountId: accountId,
+            profile: profile,
+            status: importStatus
+        )
+
+        upsertInternal(account)
+        _currentId = accountId
+
+        try? persistVault()
+
+        return .success(account)
+    }
+
+    // MARK: - §1.4 Switch (for menu-ui)
+
+    func applySwitch(accountId: String) async -> Result<Void, SwitchError> {
+        guard accounts.contains(where: { $0.accountId == accountId }) else {
+            return .failure(.accountNotFound)
+        }
+        guard let secret = try? secretStore.read(accountId: accountId) else {
+            return .failure(.keychainReadFailed)
+        }
+
+        // 原样整体写回导入时保存的官方 blob，不摘字段重建——早期实现只挑
+        // accessToken/refreshToken/expiresAt/scopes 四个认识的字段拼一份新 dict 写回，
+        // 结果永远漏掉 rateLimitTier 等没建模的字段，真机复现过：切完账号 Claude Code
+        // 直接判定会话不完整、强制重新登录。account_id/rateLimitTier/subscriptionType
+        // 这些字段官方 blob 导入时就带着，原样写回就不会再丢。
+        let result = await keychainAccess.readModifyWriteClaudeAiOauth(secret.raw)
+
+        if case .success = result {
+            _currentId = accountId
+            try? persistVault()
+        }
+
+        return result
+    }
+
+    // MARK: - §1.5 Remove (for menu-ui)
+
+    func removeAccount(accountId: String) async throws {
+        if _currentId == accountId {
+            throw AccountCredentialError.cannotRemoveCurrentAccount
+        }
+
+        guard let index = accounts.firstIndex(where: { $0.accountId == accountId }) else {
+            return
+        }
+        accounts.remove(at: index)
+        try persistVault()
+
+        // 最佳努力：账号库才是权威状态，凭据清理失败也不回滚删除，
+        // 顶多留一条拿不到 accountId 归属的孤儿 Keychain item。
+        try? secretStore.delete(accountId: accountId)
+    }
+
+    // MARK: - §1.6 Status (for menu-ui)
+
+    func accountsStatus() -> [String: AccountStatus] {
+        Dictionary(uniqueKeysWithValues: accounts.map { ($0.accountId, $0.status) })
+    }
+
+    // MARK: - Internal
+
+    /// 定主键与探测状态。
+    ///
+    /// 优先用接口返回的 account_id；探测失败时退而用 email 匹配已有账号，
+    /// 避免同一账号重复导入时每次都拿到新 UUID、在列表里堆出重复条目（audit P2-12）。
+    /// account_id 和 email 都拿不到、当前账号本来就是一条 probePending 记录、
+    /// **且这次读到的 access_token 跟那条记录里存的完全一样**时，才复用它的 UUID——
+    /// 三个条件缺一不可，尤其是最后这条：只看"当前账号 probePending"不比对 token，
+    /// 会把「登录了一个全新账号、这个新账号探测也失败」误判成「同一账号重新探测」，
+    /// 把新账号的凭据错写进旧账号的 UUID 里，两个账号的身份和凭据就此搅在一起——
+    /// 这正是「加新账号前先备份当前账号」这条建议要防的那类事故。
+    /// 三条都不成立才新建 UUID —— 本地确实无更稳定的身份线索。
+    func resolveIdentity(probed: ProfileProbe.Probed, accessToken: String) -> (accountId: String, status: AccountStatus) {
+        var status = AccountStatus()
+        status.lastProbeAt = Int64(Date().timeIntervalSince1970 * 1000)
+
+        if let pid = probed.accountId, !pid.isEmpty {
+            status.probePending = false
+            return (pid, status)
+        }
+
+        status.probePending = true
+
+        if let email = probed.profile?.email, !email.isEmpty,
+           let existing = accounts.first(where: { $0.profile?.email == email }) {
+            return (existing.accountId, status)
+        }
+
+        if let cid = _currentId,
+           let existing = accounts.first(where: { $0.accountId == cid && $0.status.probePending }),
+           let existingSecret = try? secretStore.read(accountId: cid),
+           existingSecret.accessToken == accessToken {
+            return (existing.accountId, status)
+        }
+
+        return (UUID().uuidString, status)
+    }
+
+    private func upsertInternal(_ account: Account) {
+        if let index = accounts.firstIndex(where: { $0.accountId == account.accountId }) {
+            accounts[index] = account
+        } else {
+            accounts.append(account)
+        }
+    }
+
+    private func persistVault() throws {
+        let file = AccountVaultFile(version: 1, currentId: _currentId, accounts: accounts)
+        try writeVaultFile(file)
+    }
+}

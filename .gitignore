@@ -1,0 +1,17 @@
+.DS_Store
+/.build
+/build
+/Packages
+xcuserdata/
+DerivedData/
+.swiftpm/configuration/registries.json
+.swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
+.netrc
+
+# 个人 AI 工具脚手架/工作流状态，不是这个项目的产品源码，
+# 且 .xflow/scripts 的模板脚本里带着作者本人的真实姓名+工作邮箱，不适合进公开仓库。
+.xflow/
+.xflow-runtime/
+.opencode/
+opencode.json
+tui.json

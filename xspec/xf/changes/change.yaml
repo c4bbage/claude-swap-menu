@@ -1,0 +1,62 @@
+# 变更元数据（机器可读）
+# 说明：此文件由 /xf-brainstorm 或 /xf-clarify 生成，后续步骤持续更新 phase 字段。
+#       模板位于 .xflow/templates/_shared/change.yaml
+
+id: "CHG-20260820-001"
+name: "Claude Swap Menu 核心功能全集（首个变更）"
+description: "构建 Claude Swap Menu 的 MVP：macOS 菜单栏工具统一查看多账号 Claude Code 额度、一键切换账号（替换 Keychain 凭据、无需手动 logout/login）、内置 OAuth 导入账号，采用低频刷新 + 本地缓存 + 失败降级规避风控。"
+
+# draft | in-progress | archived
+status: "in-progress"
+
+# brainstorm → clarify → design → detail → task → implement → archive
+phase: "xf-implement"
+
+priority: "P0"            # P0 | P1 | P2
+created_at: "2026-08-20"
+updated_at: "2026-08-20"
+author: "cgy"
+
+# 原始需求来源：本项目首条需求，源自 PRODUCT.md 定位陈述（无外部文档路径）。
+source_doc: "xspec/xf/PRODUCT.md"
+
+# 功能范围边界
+scope:
+  include:
+    - "菜单栏常驻状态图标 + 下拉面板，展示各账号用量条（套餐 / 5h 用量 / 7d 用量）"
+    - "一键切换账号：账号库中选账号 → 替换 Keychain 的 claudeAiOauth，无需手动 logout/login"
+    - "内置 OAuth「导入」按钮获取新账号凭据，不退出当前账号、不改动现有 Keychain"
+    - "手动刷新 / 低频自动刷新（默认 10 分钟，可关）+ 本地缓存 + 失败降级显示旧数据"
+    - "当前活动账号状态着色菜单栏图标（绿/黄/红/灰）"
+  exclude:
+    - "自动 fallback 切换、用量历史趋势、额度用尽系统通知（V2）"
+    - "伪造客户端指纹 / 模拟官方请求头 / 批量自动刷新 token"
+    - "Claude API Key（ANTHROPIC_API_KEY）管理模式"
+    - "云端同步 / 多设备共享"
+    - "单独编辑 MCP server 额外登录项（mcpOAuth 等 sibling），切号整体保留/替换不做字段级修改"
+
+affected_modules:
+  - name: "account-credentials"
+    change_type: "added"
+    module_type: "native-app"
+    summary: "Keychain 凭据读写、账号库存储、内置 OAuth「导入」获取新账号、一键切换（替换 Keychain、无需手动 logout/login）"
+  - name: "usage-service"
+    change_type: "added"
+    module_type: "native-app"
+    summary: "usage 接口查询、本地缓存写入、失败降级返回旧数据"
+  - name: "menu-ui"
+    change_type: "added"
+    module_type: "native-app"
+    summary: "菜单栏状态图标（绿/黄/红/灰）+ 下拉面板展示用量与操作（导入、切换）入口"
+  - name: "app-scheduler"
+    change_type: "added"
+    module_type: "native-app"
+    summary: "低频刷新调度 + 指数退避 + 状态判断／自动切换 gate（V2 gate 预留）"
+
+# 本次变更依赖哪些已完成的前置变更（可选）
+depends_on: []
+  # - "CHG-YYYYMMDD-NNN"
+
+# 归档时由 /xf-archive 填写
+# archived_at: "[YYYY-MM-DD]"
+flow: "xf"
