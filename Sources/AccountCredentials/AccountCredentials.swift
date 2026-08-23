@@ -62,19 +62,25 @@ actor AccountCredentials {
     ///    两个账号都导入过之后，直接在 Claude Code 里来回切，本 app 自己就能跟上。
     /// 3. 两边都对不上（全新账号，或者 logout 了）→ 置空，提示用户手动「Import Current
     ///    Session」——不自动发探测请求，导入新账号必须是用户主动触发的动作。
-    func reconcileCurrentAccount() async {
+    /// 返回值：`_currentId` 这次校正有没有指向一个新的账号（不含"从有变没有"的情况——
+    /// 那种情况没有账号可刷新用量）。调用方（`AppCoordinator`）拿这个信号去触发一次
+    /// `refreshNow()`：账号身份刚接上/换了的那一刻，usage-service 里存的还是这个账号
+    /// 上次是"当前账号"时留下的旧缓存，不主动补一次查询，用户看到的数字就会跟身份
+    /// 对不上——账号认对了、用量数字还是好几个小时前的那份，真机复现过。
+    @discardableResult
+    func reconcileCurrentAccount() async -> Bool {
         guard case .success(let live) = await keychainAccess.extractCurrentSession() else {
             if _currentId != nil {
                 _currentId = nil
                 try? persistVault()
             }
-            return
+            return false
         }
         let liveRefresh = live.refreshToken
 
         if let cid = _currentId, let stored = try? secretStore.read(accountId: cid), stored.refreshToken == liveRefresh {
             resyncIfNeeded(accountId: cid, stored: stored, live: live)
-            return
+            return false
         }
 
         if liveRefresh != nil, let match = accounts.first(where: { account in
@@ -85,13 +91,54 @@ actor AccountCredentials {
             if let stored = try? secretStore.read(accountId: match.accountId) {
                 resyncIfNeeded(accountId: match.accountId, stored: stored, live: live)
             }
-            return
+            return true
+        }
+
+        // refresh_token 对不上任何已知账号——可能是全新会话，也可能是 Claude Code
+        // 自己做了一次连 refresh_token 一起换发的刷新（真机复现过：正常使用中途，
+        // access_token 和 refresh_token 一起变了，不是用户手动重新登录）。
+        // 后一种情况下 Keychain blob 本身不含任何稳定标识（没有 email/account_id
+        // 字段），本地比对天然分不出来，所以在置空前用已有的标准身份探针
+        // （标准 Bearer，不伪装客户端，跟"Import Current Session"用的是同一条路径）
+        // 认领一次：account_id 或 email 对得上已知账号，就当作同一账号的 token
+        // 轮换处理，不产生新账号、不需要用户手动点 Import。
+        if let accessToken = live.accessToken, let reclaimed = await reclaimByProbe(accessToken: accessToken, live: live) {
+            _currentId = reclaimed
+            try? persistVault()
+            return true
         }
 
         if _currentId != nil {
             _currentId = nil
             try? persistVault()
         }
+        return false
+    }
+
+    /// 用标准身份探针（account_id 优先，email 兜底）尝试把一个 refresh_token 对不上
+    /// 任何已知账号的活跃会话，认领回某个已知账号。认领成功则同步最新凭据、清掉
+    /// needsReauth；探针失败或确实匹配不到任何已知账号则返回 nil，交由调用方按
+    /// "陌生会话"处理（置空 `_currentId`，等用户手动 Import）。
+    private func reclaimByProbe(accessToken: String, live: AccountSecret) async -> String? {
+        let probed = await profileProbe.probeAll(accessToken: accessToken)
+
+        let match: Account?
+        if let pid = probed.accountId, !pid.isEmpty {
+            match = accounts.first(where: { $0.accountId == pid })
+        } else if let email = probed.profile?.email, !email.isEmpty {
+            match = accounts.first(where: { $0.profile?.email == email })
+        } else {
+            match = nil
+        }
+
+        guard let matched = match else { return nil }
+
+        try? secretStore.write(accountId: matched.accountId, raw: live.raw)
+        if let idx = accounts.firstIndex(where: { $0.accountId == matched.accountId }) {
+            accounts[idx].status.needsReauth = false
+            accounts[idx].status.lastProbeAt = Int64(Date().timeIntervalSince1970 * 1000)
+        }
+        return matched.accountId
     }
 
     /// 同一个 refresh_token、但 access_token 不一样：大概率是 Claude Code 自己刷新过了。

@@ -81,9 +81,19 @@ final class AppCoordinator: @unchecked Sendable {
     }
 
     /// 校正当前账号跟 Claude Code 官方 Keychain 是否还对得上（用户可能绕开本 app 直接
-    /// logout/换账号）。菜单/账号管理窗口每次刷新前调用，本地读比对，零网络请求。
+    /// logout/换账号，或者 Claude Code 自己静默轮换了 refresh_token）。菜单/账号管理
+    /// 窗口每次刷新前调用，本地读比对，零网络请求（可能触发的探针请求见
+    /// `AccountCredentials.reconcileCurrentAccount` 注释）。
+    ///
+    /// 账号身份换了（`_currentId` 指向了新账号）时顺带补一次 `refreshNow()`——理由同
+    /// `applySwitch`/`importCurrentSession`：不补的话，usage-service 里存的还是这个
+    /// 账号上次是"当前账号"时留下的旧缓存，账号认对了、状态栏上的数字却还是旧的，
+    /// 得等下一次低频 tick 才会跟上，真机复现过这个错位。
     func reconcileCurrentAccount() async {
-        await _accountCredentials.reconcileCurrentAccount()
+        let changed = await _accountCredentials.reconcileCurrentAccount()
+        if changed {
+            await _scheduler.refreshNow()
+        }
     }
 
     func accountsStatus() async -> [String: AccountStatus] {

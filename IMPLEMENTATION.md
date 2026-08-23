@@ -83,7 +83,11 @@ menu-ui ──▶ app-scheduler ──▶ usage-service ──▶ account-creden
 
   1. 跟 `_currentId` 记的账号 refresh_token 一致 → 什么都不用变（顺带同步一下可能刷新过的 access_token，见下）。
   2. 跟库里**另一个**已导入账号的 refresh_token 一致 → 说明用户直接在 Claude Code 里切到了那个账号，不是通过本 app 的 Switch 按钮——**自动把 `_currentId` 挪过去**，不需要用户手动点 Switch 补状态。这是"多账号来回切"体验的关键一环：两个账号都导入过之后，直接在 Claude Code 里切，本 app 下次刷新自己就能跟上，不用每次都回来点一下。
-  3. 两边都对不上（全新账号，或者真 logout 了）→ 置空，提示手动「Import Current Session」——不自动发探测请求，导入新账号必须是用户主动触发的动作，不在后台悄悄替你发 `/api/oauth/profile`。
+  3. 两边都对不上 → 不直接置空，先试着用探针**认领**一次（见下），认领成功则等同于情形 2；认领失败（探针没拿到 account_id/email，或拿到了但确实没有匹配的已知账号）才真正置空，提示手动「Import Current Session」。
+
+  **refresh_token 对不上时先尝试探针认领，而不是直接判"陌生会话"**（真机复现的第三个坑）：第一版的假设是 refresh_token 相对稳定（观察到约 27 天有效期），只有真正登出/换账号才会变。真机复现打脸了这个假设——**正常使用过程中**，Claude Code 有时会做一次连 refresh_token 一起换发的刷新（不只是 access_token），账号本人全程没有登出、没有切换，但本地存的那份 refresh_token 就是跟活跃会话对不上了。官方 Keychain blob 里又没有任何邮箱/account_id 之类的稳定标识（`claudeAiOauth` 只有 token/过期时间/tier 几个字段），本地比对天然分不出"这是不是同一个账号"，第一版只能兜底置空 `_currentId`，逼用户手动点一次「Import Current Session」重新认领——这正是用户反馈里"一直在用、也没登出，为什么要我再点一次导入"的根因。现在改成：置空前先用跟「Import Current Session」完全同一条路径的标准身份探针（`GET /api/oauth/profile`，标准 `Authorization: Bearer`，不额外伪装任何客户端指纹）问一次，account_id 优先、email 兜底，匹配到已知账号就当作"同一账号的一次 token 轮换"直接认领（同步新凭据、清掉 `needsReauth`），不产生新账号，也不需要用户再手动操作。**这确实比之前多了一次真实请求**——但只在"refresh_token 对不上任何已知账号"这个真正需要区分"是同一账号轮换了 token 还是真的换了个新账号"的时刻才触发一次，不是定时轮询，也不是对每个账号反复重试；跟"每个账号身份一辈子只问一次服务端"的既有约束是同一个精神，只是把触发条件从"探测状态未知"扩展到"refresh_token 突然认不出了"。
+
+  **认领成功之后，得顺手补一次 `refreshNow()`，不然身份对上了、数字还是旧的**（同一次真机诊断里发现的第四个坑，跟上面这个坑是一体两面）：`reconcileCurrentAccount()` 只负责把 `_currentId` 接回正确的账号，不碰 usage-service 的缓存——而 usage-service 给某个账号的数字，只有在它是"当前账号"的那段时间里才会被 statusline 持续刷新，非当前账号的那段时间只能原地留着最后一次的旧快照。也就是说：账号从"认不出"变回"认出了"的那一刻，它对应的缓存条目大概率还停在**它上一次是当前账号时**留下的旧数字——身份修好了，状态栏/菜单里的百分比却还是好几个小时前的，得等下一次低频 tick（默认 10 分钟）才会自己追上，中间这段时间看着像是"改了但没生效"。现在 `AccountCredentials.reconcileCurrentAccount()` 改成返回一个 `Bool`（这次校正有没有真的换了 `_currentId` 指向的账号），`AppCoordinator.reconcileCurrentAccount()` 拿到 `true` 就立刻补一次 `_scheduler.refreshNow()`——跟 `applySwitch`/`importCurrentSession` 成功后补刷新是同一个理由、同一个模式，只是补的时机从"用户主动点了切换/导入"扩展到"reconcile 自己发现账号变了"。这次 `refreshNow()` 本身仍然是零新增网络请求：拉的是 Claude Code 自己产生的本地 statusline 捕获文件，不发任何真实 API 请求。
 
   **比对的是 refreshToken，不是 accessToken**（真机踩过的坑，第一版就是拿 accessToken 比的）：access_token 是短命的，Claude Code 自己用的时候会静默刷新它自己那份，跟账号有没有变、有没有登出完全无关——真机复现过：菜单栏图标突然变成 `?`、顶部摘要说"没有用量数据"，但那个账号自己的用量子菜单里数据其实还是新鲜的、数字还在正常变化，账号库文件里 `currentId` 已经被置空。refresh_token 生命周期以「天」计（观察到约 27 天），不会随每次 access_token 刷新而变，才是判断"是不是同一次登录会话"的稳定依据，现在改成比对它。
 
