@@ -22,6 +22,10 @@ public final class AppSchedulerFacade: @unchecked Sendable {
         await _engine.snapshot(for: accountId)
     }
 
+    public func forget(accountId: String) async {
+        await _engine.forget(accountId: accountId)
+    }
+
     func initialize(
         accountCredentials ac: AccountCredentials,
         usageService us: UsageService

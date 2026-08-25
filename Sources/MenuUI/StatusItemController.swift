@@ -33,6 +33,10 @@ final class StatusItemController {
             setIcon(btn, symbol: "checkmark.circle", title: percentText ?? "—", tooltip: "Sufficient", resetText: resetText)
         case .tight:
             setIcon(btn, symbol: "exclamationmark.circle", title: "\(percentText ?? "—")!", tooltip: "Tight — consider switching", resetText: resetText)
+        // 打满和"紧张"不能共用一个图标：前者是已经发不出请求、必须换号或等重置，
+        // 后者只是提醒。沿用"形状区分 + 文字后缀"的既有约定，不引入颜色维度。
+        case .limited:
+            setIcon(btn, symbol: "xmark.circle", title: "\(percentText ?? "—")!!", tooltip: "Limit reached — switch account or wait for reset", resetText: resetText)
         }
     }
 

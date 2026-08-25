@@ -100,19 +100,11 @@ final class MenuController: NSObject, NSMenuDelegate {
         if let accId = model.currentId, let entry = model.snapshots[accId], let snapshot = entry.snapshot {
             let currentLabel = model.accounts.first(where: { $0.accountId == accId })?.displayLabel ?? "Current"
             var summaryTitle = "\(currentLabel)   "
-            // 5h 窗口已经过了自己的重置时间、但这份快照是重置前抓的：不再显示那个已知
-            // 过期的百分比（可能还是三位数的超额值），改成明确说"已重置、等新数据"。
-            if snapshot.shortWindow.isStalePastReset(fetchedAt: entry.fetchedAt ?? 0) {
-                summaryTitle += "5h reset — awaiting fresh data"
-            } else {
-                summaryTitle += "5h \(Self.percentText(snapshot.shortWindow.usedPercent))"
-                if let resetsAt = snapshot.shortWindow.resetsAt, let reset = Self.resetText(epochSeconds: resetsAt) {
-                    summaryTitle += " (↻ \(reset))"
-                }
-            }
-            if let long = snapshot.longWindow {
-                summaryTitle += "  ·  7d \(Self.percentText(long.usedPercent))"
-            }
+            // 两个窗口一视同仁地渲染：7d 以前只印一个光秃秃的百分比，既没有重置倒计时
+            // 也没有"打满了"的说法——周额度打满时用户在这一行看到的是 "7d 100%"，
+            // 跟 "7d 98%" 长得几乎一样，可这两者一个是完全发不出请求、一个还能继续用。
+            let verdicts = StateClassifier().verdicts(snapshot: snapshot, fetchedAt: entry.fetchedAt ?? 0)
+            summaryTitle += verdicts.map(Self.summaryFragment).joined(separator: "  ·  ")
             if let tier = snapshot.tier {
                 summaryTitle += "  ·  \(tier)"
             }
@@ -183,11 +175,17 @@ final class MenuController: NSObject, NSMenuDelegate {
         item.image = symbolImage(isCurrent ? "checkmark.circle.fill" : "circle")
 
         var label = account.displayLabel
-        if let snap = snapshot?.snapshot {
-            if snap.shortWindow.isStalePastReset(fetchedAt: snapshot?.fetchedAt ?? 0) {
-                label += "   reset"
+        // 折叠状态下每个账号只有一行、只放得下一个数字，那就放真正卡住它的那个窗口
+        // （`governing`）：7d 打满而 5h 只用了 11% 时，这里印 11% 会让人以为这个账号
+        // 随便用——它恰恰是现在最不能选的那个。
+        if let snap = snapshot?.snapshot,
+           let verdict = StateClassifier().governing(snapshot: snap, fetchedAt: snapshot?.fetchedAt ?? 0) {
+            if verdict.isStale {
+                label += "   \(Self.staleResetText(verdict.window))"
             } else {
-                label += "   \(Self.percentText(snap.shortWindow.usedPercent))"
+                let percent = Self.percentText(verdict.window.usedPercent)
+                label += verdict.label == "5h" ? "   \(percent)" : "   \(verdict.label) \(percent)"
+                if verdict.state == .limited { label += "  ·  limit reached" }
             }
         }
         if status?.needsReauth == true { label += "  ·  needs re-auth" }
@@ -237,10 +235,15 @@ final class MenuController: NSObject, NSMenuDelegate {
     /// 百分比（可能还是三位数的超额值）——改成明确说"已重置、等新数据"。
     private func usageBar(window: Window, label: String, fetchedAt: Int64?) -> NSMenuItem {
         if window.isStalePastReset(fetchedAt: fetchedAt ?? 0) {
-            return disabledItem("  \(label)  reset — awaiting fresh data")
+            let at = window.resetsAt.map { " (\(Self.momentText(epochSeconds: $0)))" } ?? ""
+            return disabledItem("  \(label)  \(Self.staleResetText(window))\(at) — awaiting fresh data")
         }
         let bar = Self.visualBar(chars: 20, percent: window.usedPercent)
         var title = "  \(label) [\(bar)] \(Self.percentText(window.usedPercent))"
+        // 顺序依赖：上面的 isStalePastReset 已经提前 return 了，所以走到这里的百分比
+        // 一定还代表当前窗口，直接比阈值是安全的。谁要是把那个提前返回挪走/挪后，
+        // 这里就会给一份已知过期的数字盖 LIMIT 章。
+        if window.usedPercent >= StateClassifier.limitedPercent { title += " LIMIT" }
         if let resetsAt = window.resetsAt, let reset = Self.resetText(epochSeconds: resetsAt) {
             title += "  ↻ \(reset)"
         }
@@ -352,6 +355,19 @@ final class MenuController: NSObject, NSMenuDelegate {
 
     // MARK: - Formatting (纯函数，可测)
 
+    /// 摘要行里单个窗口的文案：`5h 11% (↻ 1h20m)`。
+    /// 打满时补一个 "LIMIT" —— 只印 100% 容易被读成"快满了"，实际含义是现在一个
+    /// 请求都发不出去，必须换账号或者等重置。
+    static func summaryFragment(_ verdict: StateClassifier.WindowVerdict) -> String {
+        if verdict.isStale { return "\(verdict.label) \(staleResetText(verdict.window))" }
+        var text = "\(verdict.label) \(percentText(verdict.window.usedPercent))"
+        if verdict.state == .limited { text += " LIMIT" }
+        if let resetsAt = verdict.window.resetsAt, let reset = resetText(epochSeconds: resetsAt) {
+            text += " (↻ \(reset))"
+        }
+        return text
+    }
+
     /// usedPercent 量纲为 0–100，直接取整显示。
     static func percentText(_ usedPercent: Double) -> String {
         "\(Int(usedPercent.rounded()))%"
@@ -370,6 +386,33 @@ final class MenuController: NSObject, NSMenuDelegate {
         let hours = Int(remaining) / 3600
         let minutes = (Int(remaining) % 3600) / 60
         return hours > 0 ? "\(hours)h\(String(format: "%02d", minutes))m" : "\(minutes)m"
+    }
+
+    /// 已经**过去**的重置时刻还剩多久之前，如 "2h10m"。`resetText` 只处理未来时刻
+    /// （倒计时），过去的一律返回 nil——而"这个窗口是什么时候重置的"恰恰是用户会问的
+    /// 问题（真机原话："reset 的时候是什么时候？"），数据一直在缓存里躺着，只是没印出来。
+    static func elapsedText(sinceEpochSeconds: Int64, now: Date = Date()) -> String {
+        let elapsed = max(0, now.timeIntervalSince1970 - Double(sinceEpochSeconds))
+        let hours = Int(elapsed) / 3600
+        let minutes = (Int(elapsed) % 3600) / 60
+        return hours > 0 ? "\(hours)h\(String(format: "%02d", minutes))m" : "\(minutes)m"
+    }
+
+    /// 重置时刻的钟点文案：当天只印时分（`14:10`），跨天补上日期（`8/22 04:20`）——
+    /// 光印 "04:20" 在一条 83 小时前重置的记录上是误导。
+    static func momentText(epochSeconds: Int64, now: Date = Date()) -> String {
+        let date = Date(timeIntervalSince1970: Double(epochSeconds))
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "M/d HH:mm"
+        return f.string(from: date)
+    }
+
+    /// 一个已知过期窗口的短文案：`reset 2h10m ago`（重置时刻未知时退回 `reset`）。
+    /// 用"多久之前"而不是钟点，是因为放在账号行里 `reset 14:10` 会被读成"14:10 才重置"。
+    static func staleResetText(_ window: Window, now: Date = Date()) -> String {
+        guard let resetsAt = window.resetsAt else { return "reset" }
+        return "reset \(elapsedText(sinceEpochSeconds: resetsAt, now: now)) ago"
     }
 
     /// fetchedAt 是本地写入时间，epoch **毫秒**。

@@ -69,8 +69,21 @@ struct AccountVaultFile: Codable, Sendable {
     var version: Int
     var currentId: String?
     var accounts: [Account]
+    /// 官方 Keychain 里的活跃身份上一次**换成另一个账号**的时刻（epoch 毫秒）。
+    ///
+    /// 存在的唯一理由是给 statusline 捕获定归属：`statusline_usage.json` 是一份全局
+    /// 单文件，里面只有百分比和时间戳，**不带任何账号身份**，谁渲染谁覆盖。切号之后
+    /// usage-service 会立刻按新的 currentId 去认领它——可那一刻新账号还没在 Claude Code
+    /// 里跑过一次、根本没产生过 statusline，文件里躺的是上一个账号的数字，于是被
+    /// 原样记进新账号的缓存还标成 fresh。有了这个时刻就能一句话挡掉：比它更早的捕获
+    /// 不属于现在这个账号，宁可退回旧缓存也不认。
+    ///
+    /// 只在身份真的换了时才更新——同一账号的 access_token 轮换不算换人，那些捕获
+    /// 仍然是这个账号自己产生的，照常采信。老版本文件没有这个键，解码为 nil 按 0 处理
+    /// （等于不设限，退化成旧行为，不会把已有缓存全判成不可信）。
+    var lastCredentialChangeAt: Int64?
 
-    static let empty = AccountVaultFile(version: 1, currentId: nil, accounts: [])
+    static let empty = AccountVaultFile(version: 1, currentId: nil, accounts: [], lastCredentialChangeAt: nil)
 }
 
 public enum ImportError: LocalizedError, Sendable {

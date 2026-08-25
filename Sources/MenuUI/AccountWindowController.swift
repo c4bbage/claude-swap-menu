@@ -210,10 +210,13 @@ final class AccountWindowController: NSWindowController {
     /// 百分比（可能还是三位数的超额值）——改成明确说"已重置、等新数据"。
     private func usageLineText(label: String, window: Window, fetchedAt: Int64?) -> String {
         if window.isStalePastReset(fetchedAt: fetchedAt ?? 0) {
-            return "\(label)  reset — awaiting fresh data"
+            let at = window.resetsAt.map { " (\(MenuController.momentText(epochSeconds: $0)))" } ?? ""
+            return "\(label)  \(MenuController.staleResetText(window))\(at) — awaiting fresh data"
         }
         let bar = MenuController.visualBar(chars: 24, percent: window.usedPercent)
         var text = "\(label)  [\(bar)]  \(MenuController.percentText(window.usedPercent))"
+        // 同 MenuController.usageBar：依赖上面 isStalePastReset 的提前 return。
+        if window.usedPercent >= StateClassifier.limitedPercent { text += "  LIMIT" }
         if let resetsAt = window.resetsAt, let reset = MenuController.resetText(epochSeconds: resetsAt) {
             text += "   ↻ \(reset)"
         }

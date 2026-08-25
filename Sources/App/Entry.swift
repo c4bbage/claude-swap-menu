@@ -46,6 +46,9 @@ struct ClaudeSwapMenuApp {
 
             do {
                 try await ac.initialize()
+                // 早期版本删账号时不清用量缓存，`usage_cache.json` 会留下已删账号的
+                // 孤儿条目。启动时按账号库对一遍，顺手收拾掉历史遗留。
+                await us.pruneCache(keeping: await ac.listAccounts().map { $0.accountId })
                 menuController.rebuildMenu()
             } catch {
                 print("Warning: Failed to load account vault: \(error)")
