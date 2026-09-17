@@ -3,6 +3,10 @@ import Foundation
 /// Main module coordinator for account-credentials.
 actor AccountCredentials {
     private var _currentId: String?
+    private var _lastCredentialChangeAt: Int64 = 0
+    /// tick 上读官方 Keychain item 失败过一次就自锁，直到某次用户主动触发的 reconcile
+    /// 读成功为止。见 `reconcileCurrentAccount(allowProbe:)` 里的说明。
+    private var _tickKeychainReadBlocked = false
     private var accounts: [Account]
     private let keychainAccess: KeychainAccessActor
     private let secretStore: AccountSecretStore
@@ -22,7 +26,23 @@ actor AccountCredentials {
     func initialize() async throws {
         let file = try readVaultFile()
         _currentId = file.currentId
+        _lastCredentialChangeAt = file.lastCredentialChangeAt ?? 0
         accounts = file.accounts
+    }
+
+    /// 活跃身份上一次换人的时刻（epoch 毫秒），给 usage-service 判断 statusline
+    /// 捕获归属用，详见 `AccountVaultFile.lastCredentialChangeAt`。
+    func lastCredentialChangeAt() -> Int64 {
+        _lastCredentialChangeAt
+    }
+
+    /// 所有改 `_currentId` 的地方都走这里：身份真的换了才打时间戳。
+    /// 同一账号重复赋值（例如 reconcile 确认没变、重复导入同一账号）不打——
+    /// 那些情况下已有的 statusline 捕获仍然属于这个账号，不该被作废。
+    private func setCurrentId(_ id: String?) {
+        guard _currentId != id else { return }
+        _currentId = id
+        _lastCredentialChangeAt = Int64(Date().timeIntervalSince1970 * 1000)
     }
 
     // MARK: - §1.1 Account list and current account
@@ -60,22 +80,57 @@ actor AccountCredentials {
     ///    切到了那个账号，不是通过本 app 的 Switch 按钮——**自动把 `_currentId` 挪过去**，
     ///    不用重新导入，也不用用户手动点 Switch 补状态。这是加第二个账号后最常见的场景：
     ///    两个账号都导入过之后，直接在 Claude Code 里来回切，本 app 自己就能跟上。
-    /// 3. 两边都对不上（全新账号，或者 logout 了）→ 置空，提示用户手动「Import Current
-    ///    Session」——不自动发探测请求，导入新账号必须是用户主动触发的动作。
+    /// 3. 两边都对不上（全新账号、logout 了、或者 refresh_token 被整代轮换掉了）
+    ///    → 看下面的 `allowProbe`。导入一个**新**账号始终必须是用户主动触发的动作，
+    ///    这条路径任何时候都不会自动把陌生会话变成新账号。
+    ///
+    /// `allowProbe` 决定第 3 种情况怎么办，两个调用场景要的东西不一样：
+    ///   - `true`（展开菜单/打开账号窗口，用户主动动作）：保持原行为——先用标准身份
+    ///     探针认领一次，认不回来才置空。
+    ///   - `false`（调度 tick，每 10 分钟一次）：**只做本地 Keychain 读比对，一个请求都不发**。
+    ///     README 承诺探针"永远不会按固定周期触发"，从 tick 里放开探针会直接违背这条。
+    ///     本地对不上时什么都不做（既不探测也不置空），把判断留给下一次用户主动打开菜单：
+    ///     refresh_token 刚被轮换过的当前账号在这里会暂时"对不上"，置空它只会让菜单栏
+    ///     无缘无故变成"没有当前账号"，比保留上一次已知结论更糟。
+    ///
+    /// 让 tick 也走一遍这里，是为了收窄另一个真机问题：Claude Code 自己轮换 token 之后，
+    /// 我们只有在用户碰菜单时才会把新凭据同步进 vault（`resyncIfNeeded`）。中间这段时间
+    /// 里 vault 存的是上一代凭据，refresh_token 是一次性的、换过就作废——这时候切到别的
+    /// 账号再切回来，写回去的就是一份已经被消费掉的凭据，Claude Code 只能报
+    /// "Login expired · Please run /login"。tick 每 10 分钟同步一次，把这个丢失窗口从
+    /// "你多久打开一次菜单"压到 10 分钟。注意这只是收窄不是根治：切走之后仍在运行的
+    /// 旧会话再刷新一次，照样会覆盖掉官方 item。
+    ///
     /// 返回值：`_currentId` 这次校正有没有指向一个新的账号（不含"从有变没有"的情况——
     /// 那种情况没有账号可刷新用量）。调用方（`AppCoordinator`）拿这个信号去触发一次
     /// `refreshNow()`：账号身份刚接上/换了的那一刻，usage-service 里存的还是这个账号
     /// 上次是"当前账号"时留下的旧缓存，不主动补一次查询，用户看到的数字就会跟身份
     /// 对不上——账号认对了、用量数字还是好几个小时前的那份，真机复现过。
     @discardableResult
-    func reconcileCurrentAccount() async -> Bool {
+    func reconcileCurrentAccount(allowProbe: Bool = true) async -> Bool {
+        // tick 上一次读失败过就不再自动重试。`extractCurrentSession` 把所有失败都收成
+        // 同一个 `.probeFailed`，分不出"item 不存在"和"钥匙串授权被拒/被取消"——
+        // 而后者如果每 10 分钟无人值守地重试一次，用户看到的就是每 10 分钟自己弹出来
+        // 一个钥匙串授权框，那个观感跟恶意软件没有区别。宁可退化成改动前的行为
+        // （只在用户打开菜单时校正），也不做这种事。
+        if !allowProbe && _tickKeychainReadBlocked { return false }
+
         guard case .success(let live) = await keychainAccess.extractCurrentSession() else {
+            // 读不到官方 item 未必是登出，也可能是钥匙串锁着/授权被拒这类临时故障。
+            // 只有用户主动动作那条路径才据此置空，tick 上保留上一次已知结论。
+            guard allowProbe else {
+                _tickKeychainReadBlocked = true
+                return false
+            }
             if _currentId != nil {
-                _currentId = nil
+                setCurrentId(nil)
                 try? persistVault()
             }
             return false
         }
+
+        // 读成功：解锁 tick（用户可能刚在菜单里授权过，或者钥匙串刚解锁）。
+        _tickKeychainReadBlocked = false
         let liveRefresh = live.refreshToken
 
         if let cid = _currentId, let stored = try? secretStore.read(accountId: cid), stored.refreshToken == liveRefresh {
@@ -86,7 +141,7 @@ actor AccountCredentials {
         if liveRefresh != nil, let match = accounts.first(where: { account in
             (try? secretStore.read(accountId: account.accountId))?.refreshToken == liveRefresh
         }) {
-            _currentId = match.accountId
+            setCurrentId(match.accountId)
             try? persistVault()
             if let stored = try? secretStore.read(accountId: match.accountId) {
                 resyncIfNeeded(accountId: match.accountId, stored: stored, live: live)
@@ -102,14 +157,17 @@ actor AccountCredentials {
         // （标准 Bearer，不伪装客户端，跟"Import Current Session"用的是同一条路径）
         // 认领一次：account_id 或 email 对得上已知账号，就当作同一账号的 token
         // 轮换处理，不产生新账号、不需要用户手动点 Import。
+        guard allowProbe else { return false }
+
         if let accessToken = live.accessToken, let reclaimed = await reclaimByProbe(accessToken: accessToken, live: live) {
-            _currentId = reclaimed
+            let changed = _currentId != reclaimed
+            setCurrentId(reclaimed)
             try? persistVault()
-            return true
+            return changed
         }
 
         if _currentId != nil {
-            _currentId = nil
+            setCurrentId(nil)
             try? persistVault()
         }
         return false
@@ -201,7 +259,7 @@ actor AccountCredentials {
                 && (try? secretStore.read(accountId: account.accountId))?.refreshToken == secret.refreshToken
         }) {
             try? secretStore.write(accountId: known.accountId, raw: secret.raw)
-            _currentId = known.accountId
+            setCurrentId(known.accountId)
             try? persistVault()
             return .success(known)
         }
@@ -227,7 +285,7 @@ actor AccountCredentials {
         )
 
         upsertInternal(account)
-        _currentId = accountId
+        setCurrentId(accountId)
 
         try? persistVault()
 
@@ -252,7 +310,7 @@ actor AccountCredentials {
         let result = await keychainAccess.readModifyWriteClaudeAiOauth(secret.raw)
 
         if case .success = result {
-            _currentId = accountId
+            setCurrentId(accountId)
             try? persistVault()
         }
 
@@ -331,7 +389,12 @@ actor AccountCredentials {
     }
 
     private func persistVault() throws {
-        let file = AccountVaultFile(version: 1, currentId: _currentId, accounts: accounts)
+        let file = AccountVaultFile(
+            version: 1,
+            currentId: _currentId,
+            accounts: accounts,
+            lastCredentialChangeAt: _lastCredentialChangeAt == 0 ? nil : _lastCredentialChangeAt
+        )
         try writeVaultFile(file)
     }
 }

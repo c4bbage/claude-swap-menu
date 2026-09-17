@@ -10,9 +10,12 @@ If you rotate between 2-5 Claude Code accounts to spread out usage limits, the n
 
 ## Features
 
-- Menu bar status item showing the **current account's** live 5h usage percentage and reset countdown (on hover)
+- Menu bar status item showing the **current account's** live usage percentage and reset countdown (on hover) — normally the 5h window, but it switches to 7d whenever that one is the binding constraint (a weekly-limited account is not "fine" just because its 5h window is idle)
 - Dropdown listing every imported account with 5h/7d usage bars, tier, and reset time
 - One-click switch: replaces the `claudeAiOauth` entry in the `Claude Code-credentials` Keychain item, preserving any `mcpOAuth` sibling data untouched
+- Distinct **limit-reached** state (a window at 100%), separate from "getting tight" — the two mean different things and no longer share an icon
+- (With notification permission granted) a local notification when an exhausted window is due to reset (a maxed-out window, or a 7d window that was already tight), so you don't have to remember when the account you switched away from comes back. Scheduled from data already on hand — still zero network requests. It says the window *should* be reset, never a made-up "0%"
+- Windows whose numbers are older than their own reset boundary say **when** they reset (`reset 2h10m ago (14:10)`) instead of just "reset"
 - A separate "Manage Accounts" window for a fuller view + remove
 - Everything is local. See below for exactly what network requests this app does and doesn't make.
 
@@ -22,8 +25,9 @@ This is the part that actually matters if you're trusting this tool with your Cl
 
 - **No forged client fingerprints or headers.** No `axios`/`x-stainless`/User-Agent spoofing, no pretending to be the official Claude Code client.
 - **Switching accounts makes zero network requests.** It's a local Keychain read-modify-write, full stop.
+- **No token refresh, ever.** This app never calls the OAuth token endpoint. It also means it can't keep an idle account's credential alive: Claude Code rotates refresh tokens out-of-process, and if it rotates after our last local sync, the copy we hold is spent — switching to that account then lands you at `Login expired · Please run /login`. Recovery is the normal `/login` plus one click of "Import Current Session"; the app re-identifies it as the same account rather than creating a duplicate. The scheduler's 10-minute local Keychain re-sync narrows that window but cannot close it.
 - **Usage numbers make zero *scheduled* network requests.** The only way this app currently gets live usage data is by reading Claude Code's own `statusline` payload from a local capture file — the same data Claude Code already computes for itself, with **no extra request added**. Accounts that aren't currently active in Claude Code show their last-known (potentially stale) numbers rather than being polled.
-- **The only network call**: a single `GET /api/oauth/profile` (standard `Authorization: Bearer`, no exotic headers, no client-fingerprint mimicry) to resolve an account's email/account_id. This fires once per unique account on first import, and — since Claude Code sometimes rotates the refresh_token during normal use, not just on logout — it can also fire again if the app can no longer recognize the live session by refresh_token match, so it can re-identify and reclaim the same account instead of asking you to re-import by hand. It never fires on a fixed schedule and never polls.
+- **The only network call**: a single `GET /api/oauth/profile` (standard `Authorization: Bearer`, no exotic headers, no client-fingerprint mimicry) to resolve an account's email/account_id. This fires once per unique account on first import, and — since Claude Code sometimes rotates the refresh_token during normal use, not just on logout — it can also fire again if the app can no longer recognize the live session by refresh_token match, so it can re-identify and reclaim the same account instead of asking you to re-import by hand. It never fires on a fixed schedule and never polls — the background tick does re-check the Keychain every 10 minutes, but that check is local-only and can never trigger the probe.
 - **Credentials never touch a plain file.** Access/refresh tokens live in their own Keychain item (`com.cgy.claudeswapmenu.credentials`), one entry per account, entirely separate from Claude Code's own item. `accounts.json` on disk holds only non-secret metadata (label, email, status flags) at `0600`.
 - **Tokens never hit `argv`.** All Keychain writes go through `security -i` over stdin, so credentials never appear in `ps` output or shell history.
 - No `ANTHROPIC_API_KEY` support, no cloud sync, no batch/automatic token refresh, no decrypting or reverse-engineering the official OAuth protocol.

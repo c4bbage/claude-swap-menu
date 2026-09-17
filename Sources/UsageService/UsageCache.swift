@@ -35,6 +35,10 @@ final class UsageCache: @unchecked Sendable {
         _entries[accountId]
     }
 
+    func accountIds() -> [String] {
+        Array(_entries.keys)
+    }
+
     func write(accountId: String, snapshot: UsageSnapshot, fetchedAt: Int64, sourceFresh: Bool = true) {
         _entries[accountId] = CacheEntry(snapshot: snapshot, fetchedAt: fetchedAt, sourceFresh: sourceFresh)
         writeToDisk()

@@ -52,19 +52,24 @@ final class AppCoordinator: @unchecked Sendable {
         }
     }
 
-    /// 状态栏文字用当前账号 5h 用量百分比取代色块；重置倒计时放进 tooltip——
+    /// 状态栏文字用当前账号的用量百分比取代色块；重置倒计时放进 tooltip——
     /// 反馈里两次问到"不知道什么时候恢复"，鼠标悬停在图标上就该能看到，不用等展开菜单。
+    ///
+    /// 显示哪个窗口由 `StateClassifier.governing` 决定，不再写死 5h：7d 打满而 5h 只用了
+    /// 11% 时，状态栏顶着 "11%" 是在骗人——那一刻真正卡住你的是 7d，就显示 7d 的数字和
+    /// 它的重置倒计时，并且加上 "7d " 前缀说明这不是默认的 5h 口径。
     private func currentUsageInfo() async -> (percentText: String?, resetText: String?) {
         guard let cid = await _accountCredentials.currentId() else { return (nil, nil) }
         let snap = await _usageService.cachedSnapshot(for: cid)
-        guard let shortWindow = snap.snapshot?.shortWindow else { return (nil, nil) }
+        guard let snapshot = snap.snapshot,
+              let verdict = StateClassifier().governing(snapshot: snapshot, fetchedAt: snap.fetchedAt ?? 0)
+        else { return (nil, nil) }
         // 窗口已经过了自己的重置时间、但这份快照是重置前抓的：不再显示那个已知过期的
         // 百分比——退回 "—" 占位符（跟 no-data 状态复用同一套 UI，不额外编新字符串）。
-        if shortWindow.isStalePastReset(fetchedAt: snap.fetchedAt ?? 0) {
-            return (nil, nil)
-        }
-        let percentText = MenuController.percentText(shortWindow.usedPercent)
-        let resetText = shortWindow.resetsAt.flatMap { MenuController.resetText(epochSeconds: $0) }
+        if verdict.isStale { return (nil, nil) }
+        let percent = MenuController.percentText(verdict.window.usedPercent)
+        let percentText = verdict.label == "5h" ? percent : "\(verdict.label) \(percent)"
+        let resetText = verdict.window.resetsAt.flatMap { MenuController.resetText(epochSeconds: $0) }
         return (percentText, resetText)
     }
 
@@ -136,6 +141,10 @@ final class AppCoordinator: @unchecked Sendable {
 
     func removeAccount(accountId: String) async throws {
         try await _accountCredentials.removeAccount(accountId: accountId)
+        // 账号库是权威状态，删掉之后用量缓存和调度器内存里的镜像也要跟着清，
+        // 否则 usage_cache.json 会留下孤儿条目（真机上已经攒了一条）。
+        await _usageService.forget(accountId: accountId)
+        await _scheduler.forget(accountId: accountId)
         _menuController.rebuildMenu()
     }
 

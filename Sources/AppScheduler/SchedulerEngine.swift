@@ -65,6 +65,13 @@ actor AppScheduler {
 
     private func tick() async {
         guard let ac = _accountCredentials else { return }
+
+        // 每个 tick 先做一次零请求的本地校正（`allowProbe: false`——README 承诺身份探针
+        // 永远不按固定周期触发，这里绝不能放开）。目的有二：把 Claude Code 自己轮换过的
+        // access_token 同步进 vault，别让我们存着一份已经作废的凭据等着下次切换时写回去；
+        // 以及跟上用户直接在 Claude Code 里切到另一个已导入账号的情况。
+        await ac.reconcileCurrentAccount(allowProbe: false)
+
         let accounts = await ac.listAccounts()
         guard !accounts.isEmpty else { return }
         let currentId = await ac.currentId()
@@ -116,6 +123,7 @@ actor AppScheduler {
         let classifier = StateClassifier()
         let accountIds = accounts.map { $0.accountId }
         _usageStates = classifier.classifyAll(accountIds: accountIds, mirror: _mirror)
+        syncResetAlerts(accounts: accounts, classifier: classifier)
 
         let active = classifier.classifyActive(mirror: _mirror, currentId: currentId)
         _activeContinuation.yield(active)
@@ -166,10 +174,30 @@ actor AppScheduler {
         let classifier = StateClassifier()
         let accountIds = accounts.map { $0.accountId }
         _usageStates = classifier.classifyAll(accountIds: accountIds, mirror: _mirror)
+        syncResetAlerts(accounts: accounts, classifier: classifier)
 
         let cid = await ac.currentId()
         let active = classifier.classifyActive(mirror: _mirror, currentId: cid)
         _activeContinuation.yield(active)
+    }
+
+    /// 把"哪些窗口该到点提醒"同步给系统（零请求：`fireAt` 全部来自已经拿到的 `resetsAt`）。
+    /// 每次分类之后都跑一遍——identifier 是幂等的，重复调用不会堆积；
+    /// 窗口翻篇之后旧的那条会因为不在期望集合里而被撤掉。
+    private func syncResetAlerts(accounts: [Account], classifier: StateClassifier) {
+        let inputs: [ResetAlertInput] = accounts.compactMap { account in
+            guard let entry = _mirror.entry(account.accountId) else { return nil }
+            return ResetAlertInput(
+                accountId: account.accountId,
+                displayLabel: account.displayLabel,
+                snapshot: entry.snapshot,
+                fetchedAt: entry.fetchedAt
+            )
+        }
+        ResetNotifier.shared.sync(
+            ResetAlertBuilder.alerts(for: inputs, classifier: classifier),
+            hasInputs: !inputs.isEmpty
+        )
     }
 
     // MARK: - Backoff bookkeeping
@@ -214,6 +242,13 @@ actor AppScheduler {
         _mirror.snapshot(accountId)
     }
 
+    /// 账号被删除：连带清掉内存里的快照镜像和状态结论，否则菜单重建时还会读到
+    /// 已删账号的旧状态。
+    func forget(accountId: String) {
+        _mirror.remove(accountId)
+        _usageStates.removeValue(forKey: accountId)
+    }
+
     // MARK: - Config accessors (contracts §1)
 
     nonisolated static var autoRefreshEnabled: Bool {
@@ -243,6 +278,7 @@ extension UsageState {
         switch self {
         case .sufficient: return "sufficient"
         case .tight: return "tight"
+        case .limited: return "limited"
         case .noData: return "noData"
         }
     }

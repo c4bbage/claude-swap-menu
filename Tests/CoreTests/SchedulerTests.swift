@@ -138,3 +138,88 @@ struct StateClassifierTests {
         #expect(c.classifyAccount("a", mirror: m) == .sufficient)
     }
 }
+
+/// 7d 窗口参与判定（回归护栏）。
+///
+/// 现场事故：Claude Code 已经在报 "You've hit your weekly limit · resets Aug 27 at 1pm"，
+/// 而 usage_cache.json 里这个账号是 `5h 11% / 7d 100%`——旧实现只看 5h，菜单栏一路绿勾。
+struct LongWindowClassificationTests {
+
+    private func mirror(short: Double, long: Double?, fetchedAt: Int64 = 0) -> StateClassifier.UsageMirror {
+        var m = StateClassifier.UsageMirror()
+        m.set("a", snapshot: UsageSnapshot(
+            tier: nil,
+            shortWindow: Window(usedPercent: short),
+            longWindow: long.map { Window(usedPercent: $0) }
+        ), fetchedAt: fetchedAt)
+        return m
+    }
+
+    @Test func weeklyLimitedIsLimitedEvenWhenShortWindowIsIdle() {
+        let c = StateClassifier(threshold: 80)
+        #expect(c.classifyAccount("a", mirror: mirror(short: 11, long: 100)) == .limited)
+    }
+
+    @Test func longWindowAloneCanBeTight() {
+        let c = StateClassifier(threshold: 80)
+        #expect(c.classifyAccount("a", mirror: mirror(short: 5, long: 85)) == .tight)
+    }
+
+    @Test func shortWindowLimitIsAlsoLimited() {
+        let c = StateClassifier(threshold: 80)
+        #expect(c.classifyAccount("a", mirror: mirror(short: 100, long: 20)) == .limited)
+    }
+
+    @Test func bothWindowsQuietStaysSufficient() {
+        let c = StateClassifier(threshold: 80)
+        #expect(c.classifyAccount("a", mirror: mirror(short: 11, long: 72)) == .sufficient)
+    }
+
+    /// 5h 跨过自己的重置时刻只赦免 5h，不能顺手把 7d 打满的事实一起抹掉——
+    /// 旧实现在这条路径上直接 `return .sufficient`，等于每 5 小时把周限流报成"正常"一次。
+    @Test func shortWindowResetDoesNotForgiveLimitedLongWindow() {
+        var m = StateClassifier.UsageMirror()
+        let longAgo: Int64 = 1_000_000
+        m.set("a", snapshot: UsageSnapshot(
+            tier: nil,
+            shortWindow: Window(usedPercent: 108, resetsAt: longAgo + 100),
+            longWindow: Window(usedPercent: 100, resetsAt: 4_000_000_000)
+        ), fetchedAt: longAgo * 1000)
+        let c = StateClassifier(threshold: 80)
+        #expect(c.classifyAccount("a", mirror: m) == .limited)
+    }
+
+    /// UI 要显示"真正卡住你的那个窗口"的数字，不是永远显示 5h。
+    @Test func governingWindowIsTheWorstOne() {
+        let c = StateClassifier(threshold: 80)
+        let snapshot = UsageSnapshot(
+            tier: nil,
+            shortWindow: Window(usedPercent: 11),
+            longWindow: Window(usedPercent: 100)
+        )
+        let v = c.governing(snapshot: snapshot, fetchedAt: 0)
+        #expect(v?.label == "7d")
+        #expect(v?.window.usedPercent == 100)
+        #expect(v?.state == .limited)
+    }
+
+    /// 并列时保留 5h：状态栏历来显示的就是这个数字，没有理由无缘无故换口径。
+    @Test func governingPrefersShortWindowOnTie() {
+        let c = StateClassifier(threshold: 80)
+        let snapshot = UsageSnapshot(
+            tier: nil,
+            shortWindow: Window(usedPercent: 10),
+            longWindow: Window(usedPercent: 70)
+        )
+        #expect(c.governing(snapshot: snapshot, fetchedAt: 0)?.label == "5h")
+    }
+
+    @Test func missingLongWindowFallsBackToShortAlone() {
+        let c = StateClassifier(threshold: 80)
+        #expect(c.classifyAccount("a", mirror: mirror(short: 95, long: nil)) == .tight)
+        #expect(c.governing(
+            snapshot: UsageSnapshot(tier: nil, shortWindow: Window(usedPercent: 95), longWindow: nil),
+            fetchedAt: 0
+        )?.label == "5h")
+    }
+}

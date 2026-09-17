@@ -49,15 +49,38 @@ actor UsageService {
         }
         defer { inFlight.unregister(accountId: accountId) }
 
+        // 捕获必须晚于"活跃身份上一次换人"的时刻才认——否则切号后的第一次刷新会把
+        // 上一个账号留在全局捕获文件里的数字记成新账号的，详见 StatuslineUsageReader。
         if let ac = _accountCredentials,
            await ac.currentId() == accountId,
-           let snapshot = statuslineReader.readFresh() {
+           let snapshot = statuslineReader.readFresh(notBeforeMs: await ac.lastCredentialChangeAt()) {
             let now = Int64(Date().timeIntervalSince1970 * 1000)
             cache.write(accountId: accountId, snapshot: snapshot, fetchedAt: now)
             return UsageResult(accountId: accountId, snapshot: snapshot, fetchedAt: now, fresh: true, status: .ok)
         }
 
         return cachedFallback(accountId: accountId)
+    }
+
+    /// 账号被删除时清掉它的缓存条目。不清的话 `usage_cache.json` 会一直留着孤儿数据
+    /// （真机上就攒下了一条已删账号的记录），删号再重新导入还可能撞回同一个 accountId、
+    /// 直接读到上一辈子的用量数字。
+    func forget(accountId: String) {
+        cache.remove(accountId: accountId)
+    }
+
+    /// 启动时按账号库清理缓存：不在库里的条目一律丢弃，收拾掉历史遗留的孤儿。
+    ///
+    /// **账号库为空时一条都不删**：`readVaultFile` 有一条损坏分支会把 accounts.json
+    /// 改名成 .corrupted 再返回空库，这时候拿"空"去对账等于把所有缓存清光——而非当前
+    /// 账号的用量根本没有第二个来源（见 §5 已知限制），清掉就是永久丢失。空库本来也
+    /// 没什么可对账的，跳过零成本。
+    func pruneCache(keeping accountIds: [String]) {
+        guard !accountIds.isEmpty else { return }
+        let keep = Set(accountIds)
+        for id in cache.accountIds() where !keep.contains(id) {
+            cache.remove(accountId: id)
+        }
     }
 
     func cachedSnapshot(for accountId: String) -> (snapshot: UsageSnapshot?, fetchedAt: Int64?) {

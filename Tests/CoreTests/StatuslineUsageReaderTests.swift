@@ -49,4 +49,45 @@ struct StatuslineUsageReaderTests {
         let data = Data(#"{"captured_at":1799999999}"#.utf8)
         #expect(StatuslineUsageReader.parseIfFresh(data: data, maxAgeSec: 1200, now: now) == nil)
     }
+
+    // MARK: - 捕获归属（notBeforeMs）
+
+    /// 切号那一刻文件里躺的还是**上一个账号**的数字：新账号还没在 Claude Code 里跑过，
+    /// 不可能已经产生过 statusline。照单全收就是把 A 的用量当成 B 的记进缓存还标 fresh，
+    /// 最长顶掉 B 自己的真实数据 20 分钟。
+    @Test func rejectsCaptureFromBeforeTheIdentityChanged() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let data = payload(fiveHourPercent: 42, capturedAt: 1_800_000_000 - 60)
+        let switchedAt: Int64 = (1_800_000_000 - 30) * 1000
+        #expect(StatuslineUsageReader.parseIfFresh(
+            data: data, maxAgeSec: 1200, now: now, notBeforeMs: switchedAt) == nil)
+    }
+
+    @Test func acceptsCaptureProducedAfterTheIdentityChanged() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let data = payload(fiveHourPercent: 42, capturedAt: 1_800_000_000 - 30)
+        let switchedAt: Int64 = (1_800_000_000 - 60) * 1000
+        let snapshot = StatuslineUsageReader.parseIfFresh(
+            data: data, maxAgeSec: 1200, now: now, notBeforeMs: switchedAt)
+        #expect(snapshot?.shortWindow.usedPercent == 42)
+    }
+
+    /// captured_at 是秒级向下取整的，跟毫秒级的换人时刻天然有不到 1 秒的模糊带；
+    /// 这条带子必须倒向"拒绝"——丢一份几秒后就会被补上的捕获，好过把上一个账号的
+    /// 数字挂到新账号头上。
+    @Test func sameSecondCaptureIsRejected() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let data = payload(fiveHourPercent: 42, capturedAt: 1_800_000_000 - 10)
+        let switchedAt: Int64 = (1_800_000_000 - 10) * 1000
+        #expect(StatuslineUsageReader.parseIfFresh(
+            data: data, maxAgeSec: 1200, now: now, notBeforeMs: switchedAt) == nil)
+    }
+
+    /// 老账号库里没有这个时刻（解码为 nil → 0）：退化成旧行为，不把已有捕获全判成不可信。
+    @Test func zeroNotBeforeKeepsLegacyBehaviour() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let data = payload(fiveHourPercent: 42, capturedAt: 1_800_000_000 - 600)
+        #expect(StatuslineUsageReader.parseIfFresh(
+            data: data, maxAgeSec: 1200, now: now, notBeforeMs: 0) != nil)
+    }
 }

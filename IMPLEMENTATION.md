@@ -87,7 +87,7 @@ menu-ui ──▶ app-scheduler ──▶ usage-service ──▶ account-creden
 
   **refresh_token 对不上时先尝试探针认领，而不是直接判"陌生会话"**（真机复现的第三个坑）：第一版的假设是 refresh_token 相对稳定（观察到约 27 天有效期），只有真正登出/换账号才会变。真机复现打脸了这个假设——**正常使用过程中**，Claude Code 有时会做一次连 refresh_token 一起换发的刷新（不只是 access_token），账号本人全程没有登出、没有切换，但本地存的那份 refresh_token 就是跟活跃会话对不上了。官方 Keychain blob 里又没有任何邮箱/account_id 之类的稳定标识（`claudeAiOauth` 只有 token/过期时间/tier 几个字段），本地比对天然分不出"这是不是同一个账号"，第一版只能兜底置空 `_currentId`，逼用户手动点一次「Import Current Session」重新认领——这正是用户反馈里"一直在用、也没登出，为什么要我再点一次导入"的根因。现在改成：置空前先用跟「Import Current Session」完全同一条路径的标准身份探针（`GET /api/oauth/profile`，标准 `Authorization: Bearer`，不额外伪装任何客户端指纹）问一次，account_id 优先、email 兜底，匹配到已知账号就当作"同一账号的一次 token 轮换"直接认领（同步新凭据、清掉 `needsReauth`），不产生新账号，也不需要用户再手动操作。**这确实比之前多了一次真实请求**——但只在"refresh_token 对不上任何已知账号"这个真正需要区分"是同一账号轮换了 token 还是真的换了个新账号"的时刻才触发一次，不是定时轮询，也不是对每个账号反复重试；跟"每个账号身份一辈子只问一次服务端"的既有约束是同一个精神，只是把触发条件从"探测状态未知"扩展到"refresh_token 突然认不出了"。
 
-  **认领成功之后，得顺手补一次 `refreshNow()`，不然身份对上了、数字还是旧的**（同一次真机诊断里发现的第四个坑，跟上面这个坑是一体两面）：`reconcileCurrentAccount()` 只负责把 `_currentId` 接回正确的账号，不碰 usage-service 的缓存——而 usage-service 给某个账号的数字，只有在它是"当前账号"的那段时间里才会被 statusline 持续刷新，非当前账号的那段时间只能原地留着最后一次的旧快照。也就是说：账号从"认不出"变回"认出了"的那一刻，它对应的缓存条目大概率还停在**它上一次是当前账号时**留下的旧数字——身份修好了，状态栏/菜单里的百分比却还是好几个小时前的，得等下一次低频 tick（默认 10 分钟）才会自己追上，中间这段时间看着像是"改了但没生效"。现在 `AccountCredentials.reconcileCurrentAccount()` 改成返回一个 `Bool`（这次校正有没有真的换了 `_currentId` 指向的账号），`AppCoordinator.reconcileCurrentAccount()` 拿到 `true` 就立刻补一次 `_scheduler.refreshNow()`——跟 `applySwitch`/`importCurrentSession` 成功后补刷新是同一个理由、同一个模式，只是补的时机从"用户主动点了切换/导入"扩展到"reconcile 自己发现账号变了"。这次 `refreshNow()` 本身仍然是零新增网络请求：拉的是 Claude Code 自己产生的本地 statusline 捕获文件，不发任何真实 API 请求。
+  **认领成功之后，得顺手补一次 `refreshNow()`，不然身份对上了、数字还是旧的**（同一次真机诊断里发现的第四个坑，跟上面这个坑是一体两面）：`reconcileCurrentAccount()` 只负责把 `_currentId` 接回正确的账号，不碰 usage-service 的缓存——而 usage-service 给某个账号的数字，只有在它是"当前账号"的那段时间里才会被 statusline 持续刷新，非当前账号的那段时间只能原地留着最后一次的旧快照。也就是说：账号从"认不出"变回"认出了"的那一刻，它对应的缓存条目大概率还停在**它上一次是当前账号时**留下的旧数字——身份修好了，状态栏/菜单里的百分比却还是好几个小时前的，得等下一次低频 tick（默认 10 分钟）才会自己追上，中间这段时间看着像是"改了但没生效"。现在 `AccountCredentials.reconcileCurrentAccount()` 改成返回一个 `Bool`（这次校正有没有真的换了 `_currentId` 指向的账号），`AppCoordinator.reconcileCurrentAccount()` 拿到 `true` 就立刻补一次 `_scheduler.refreshNow()`——跟 `applySwitch`/`importCurrentSession` 成功后补刷新是同一个理由、同一个模式，只是补的时机从"用户主动点了切换/导入"扩展到"reconcile 自己发现账号变了"。**§2.6 之后这个返回值收紧了一点**：探针认领回来的如果就是原来那个账号（token 被整代轮换、身份没变），现在返回 `false` 不再补刷新——身份没换人就不会打 `lastCredentialChangeAt` 时间戳，已有的 statusline 捕获仍然属于这个账号、缓存本来就是对的，这一次刷新纯属多余。只有真的换了账号才补。这次 `refreshNow()` 本身仍然是零新增网络请求：拉的是 Claude Code 自己产生的本地 statusline 捕获文件，不发任何真实 API 请求。
 
   **比对的是 refreshToken，不是 accessToken**（真机踩过的坑，第一版就是拿 accessToken 比的）：access_token 是短命的，Claude Code 自己用的时候会静默刷新它自己那份，跟账号有没有变、有没有登出完全无关——真机复现过：菜单栏图标突然变成 `?`、顶部摘要说"没有用量数据"，但那个账号自己的用量子菜单里数据其实还是新鲜的、数字还在正常变化，账号库文件里 `currentId` 已经被置空。refresh_token 生命周期以「天」计（观察到约 27 天），不会随每次 access_token 刷新而变，才是判断"是不是同一次登录会话"的稳定依据，现在改成比对它。
 
@@ -110,7 +110,7 @@ menu-ui ──▶ app-scheduler ──▶ usage-service ──▶ account-creden
 > - **非当前账号，或 statusline 暂时没有新鲜捕获**：直接读本地缓存里的旧数据，`fresh = false`，不发请求。
 > - **代价是明确的**：非当前账号从此不会再有实时数字，只能看到它最后一次作为当前账号时留下的快照，除非切到它、等 Claude Code 自己产生新的 statusline 捕获。这与 PRODUCT.md「一眼看到所有账号用量」的原始设想有出入——是用户在权衡"多账号实时可见"与"零请求"之后明确选择的取舍，不是遗漏。
 
-**statusline 数据源**（`StatuslineUsageReader.swift`）：`fetchUsage(accountId:)` 判断 `accountId` 是否为当前活跃账号，且 `~/Library/Application Support/ClaudeSwapMenu/statusline_usage.json` 里有新鲜捕获（`captured_at` 在 `maxAgeSec`=1200s 内，且不接受"未来"时间戳）——命中直接用，不发一次 HTTP。该文件由 `scripts/statusline-probe.sh` 写入，字段名（`five_hour`/`seven_day`）与 `UsageApiClient` 的解析容错逻辑直接复用。
+**statusline 数据源**（`StatuslineUsageReader.swift`）：`fetchUsage(accountId:)` 判断 `accountId` 是否为当前活跃账号，且 `~/Library/Application Support/ClaudeSwapMenu/statusline_usage.json` 里有新鲜捕获（`captured_at` 在 `maxAgeSec`=1200s 内、不接受"未来"时间戳、且**晚于活跃身份上一次换人的时刻** `notBeforeMs`，见 §2.6 第 1 条）——命中直接用，不发一次 HTTP。该文件由 `scripts/statusline-probe.sh` 写入，字段名（`five_hour`/`seven_day`）与 `UsageApiClient` 的解析容错逻辑直接复用。
 
   **已接入用户真实的 `~/.claude/statusline-command.sh`**（2026-08-21，经用户明确同意后接入）：原脚本第 4 行 `input=$(cat)` 之后插入一个守卫块：
   ```sh
@@ -150,21 +150,22 @@ menu-ui ──▶ app-scheduler ──▶ usage-service ──▶ account-creden
 
 **退避算法**（`BackoffTracker.delaySeconds`）：`delay = min(base * 2^failures, cap)`，默认 `base=600s, cap=1800s`。实现上**先把移位量封顶在 31 位再做乘法溢出检测**（`multipliedReportingOverflow`），而不是直接 `base * (1 << failures)` 再 `min`——原始写法在约 54 次连续失败（cap=1800s 时约 27 小时）时整数溢出会 trap 崩溃。
 
-**状态判断**（`StateClassifier.swift`）：`usedPercent >= threshold(80.0) → tight`，否则 `sufficient`；无快照 → `noData`。阈值与 `usedPercent` 同为 0–100 量纲（`Config.stateThreshold = 80.0`，`autoSwitchThreshold = 90.0` 为 V2 预留、MVP 不生效）。当前活跃账号的分类结果驱动菜单栏图标形状。
+**状态判断**（`StateClassifier.swift`）：**5h 和 7d 两个窗口分别判，取更坏的那个**——`usedPercent >= 100 → limited`（额度打满，现在一个请求都发不出去），`>= threshold(80.0) → tight`，否则 `sufficient`；无快照 → `noData`。阈值与 `usedPercent` 同为 0–100 量纲（`Config.stateThreshold = 80.0`，`autoSwitchThreshold = 90.0` 为 V2 预留、MVP 不生效）。当前活跃账号的分类结果驱动菜单栏图标形状。
 
-**跨过窗口自己的重置时间会自动恢复，不用等抓到新数据**（`Window.isStalePastReset`，真机反馈"五个小时后会不会自动显示重置后的结论"）：`resetsAt` 早先只用来算倒计时文案，从没被当过判断依据——`fetchedAt`（缓存这份快照的时刻）如果早于 `resetsAt`，说明这个 `usedPercent` 描述的是上一个窗口，新窗口早开始了，只是还没抓到新数据，旧数字（可能还是三位数的超额值）会一直显示到真的抓到新数据为止，哪怕已经过了重置时间很久。现在 `StateClassifier.classifyAccount` 会先检查这个条件，命中就直接判 `.sufficient`（不再判 tight）——这个检查零请求、纯本地时间戳比较，在下一次 tick（默认最多 10 分钟）就会自动生效，不需要用户做任何操作，也不需要真的抓到新数据。展示层（状态栏 tooltip、下拉菜单摘要行/子菜单、账号管理窗口）同步做了对应处理：命中时不再显示那个已知过期的百分比，改成明确的 "reset — awaiting fresh data" 文案，而不是继续显示一个已知不对的数字，也不会为了好看而编一个 0% 出来。单测见 `Tests/CoreTests/WindowStalenessTests.swift`。
+**跨过窗口自己的重置时间会自动恢复，不用等抓到新数据**（`Window.isStalePastReset`，真机反馈"五个小时后会不会自动显示重置后的结论"）：`resetsAt` 早先只用来算倒计时文案，从没被当过判断依据——`fetchedAt`（缓存这份快照的时刻）如果早于 `resetsAt`，说明这个 `usedPercent` 描述的是上一个窗口，新窗口早开始了，只是还没抓到新数据，旧数字（可能还是三位数的超额值）会一直显示到真的抓到新数据为止，哪怕已经过了重置时间很久。现在 `StateClassifier.verdict(for:)` 会先检查这个条件，命中就把**那一个窗口**判成 `.sufficient`（不再判 tight）——注意只赦免跨过重置的那个窗口，5h 重置了不代表 7d 也重置了（见 §2.6 的第 2 条）——这个检查零请求、纯本地时间戳比较，在下一次 tick（默认最多 10 分钟）就会自动生效，不需要用户做任何操作，也不需要真的抓到新数据。展示层（状态栏 tooltip、下拉菜单摘要行/子菜单、账号管理窗口）同步做了对应处理：命中时不再显示那个已知过期的百分比，改成明确的 "reset — awaiting fresh data" 文案，而不是继续显示一个已知不对的数字，也不会为了好看而编一个 0% 出来。单测见 `Tests/CoreTests/WindowStalenessTests.swift`。
 
 ### 2.4 menu-ui
 
 **状态栏不用颜色**（`StatusItemController.swift`）：早期版本用 `NSBezierPath` 画色块图标（绿/红/灰/黄），已删除（`StatusColors.swift` 整个文件移除）。第一版改成纯文字（`"C 37%"`），能用但太像占位符——字母 `C` 本身不是图标。第二版换成 SF Symbol，但用的是形状各异的符号（`gauge.medium`/`exclamationmark.triangle`/`arrow.triangle.2.circlepath`），实测反馈想要「加个框、保持透明」。现在统一成 **`.circle` 结尾的符号**，视觉上都带一圈细边框，状态靠**图标形状**区分，颜色维度完全不用（符合「不能用颜色展示」的要求）；符号是系统模板图（template image），本身就是单色透明背景，不用额外处理就满足「保持透明」——所有候选符号名都在本机跑过一次性验证脚本确认真实存在，不是照着猜：
   - sufficient：`checkmark.circle` + 百分比
   - tight：`exclamationmark.circle` + 百分比 + `!`
+  - limited：`xmark.circle` + 百分比 + `!!`（额度打满，必须换号或等重置——跟"紧张"是两回事，不能共用一个图标）
   - noData：`questionmark.circle` + "—"
   - operating（切换/导入/刷新进行中的瞬态）：`arrow.triangle.2.circlepath.circle` + "···"
 
   **没有直接用 Claude 官方图标**：这是非官方第三方工具，还管着真实账号切换，菜单栏顶着和官方完全一样的图标容易被误认成 Anthropic 自己的产品，是品牌误导风险，没有做。
 
-  百分比是**当前活跃账号**的 5h 用量，取自 `UsageService.cachedSnapshot(for:)`，不是编出来的占位符。下拉菜单内部也同步做了这版视觉更新：账号列表顶部的摘要行、每个账号行都换成 `symbolImage()`（`checkmark.circle.fill`/`circle` 表示是否当前账号）+ 内联百分比，不用再展开子菜单才能看到数字。
+  百分比是**当前活跃账号**里那个"真正卡住你"的窗口（`StateClassifier.governing`），取自 `UsageService.cachedSnapshot(for:)`，不是编出来的占位符——通常就是 5h，但 7d 更坏时显示 7d 并带上 `7d ` 前缀说明换了口径。下拉菜单内部也同步做了这版视觉更新：账号列表顶部的摘要行、每个账号行都换成 `symbolImage()`（`checkmark.circle.fill`/`circle` 表示是否当前账号）+ 内联百分比，不用再展开子菜单才能看到数字。
 
   **重置倒计时提到状态栏 tooltip + 下拉菜单顶部摘要行**（真机反馈两次问到"不知道什么时候恢复"）：这个信息本来就有（`MenuController.resetText`），但只在每个账号的展开子菜单里才看得到，得多点一层。现在鼠标悬停在状态栏图标上（不用点开菜单）、以及下拉菜单顶部摘要行（不用展开子菜单）都能直接看到，如 `Claude Swap Menu — Tight — consider switching · resets in 1h19m`。`AppCoordinator.currentUsageInfo()` 把百分比和重置时间一起算好传给 `StatusItemController.update(...)`。
 
@@ -202,6 +203,44 @@ menu-ui ──▶ app-scheduler ──▶ usage-service ──▶ account-creden
 
   **导入/切换成功后立即 `_scheduler.refreshNow()`**（`applySwitch`/`importCurrentSession` 内，实测发现的问题）：早期实现导入或切换成功只 `rebuildMenu()`，新账号的用量要等下一次低频 tick（默认 10 分钟）才会出现，状态栏在此之前一直显示"无数据"，看起来像是没生效。现在成功分支会立刻触发一次手动刷新（复用已有的、忽略退避的 `refreshNow` 路径），新账号导入/切换后几秒内就能看到用量。
 
+### 2.6 一次真机诊断：账号 limit 之后，界面在骗人
+
+背景是一份现场记录：Claude Code 终端里已经在报 `You've hit your weekly limit · resets Aug 27 at 1pm`，同一时刻 `usage_cache.json` 里这个账号写着 `5h 11% / 7d 100%（重置 8/27 13:00）`，而菜单栏顶着一个绿色的 `checkmark.circle 11%`。四个独立的缺陷叠在一起，逐条记下来。
+
+**1. statusline 捕获没有身份，切号后被错记到新账号头上。** `statusline_usage.json` 是全局单文件，字段只有百分比和 `captured_at`，**不带任何账号标识**，谁渲染 statusline 谁覆盖。而 `applySwitch` 成功后立刻 `_currentId = 新账号` 并触发 `refreshNow()`（§2.5 那条"切换后立即刷新"），这一刻新账号还没在 Claude Code 里跑过任何一条消息、根本没产生过 statusline——文件里躺的是**上一个账号**的数字，却被原样写进新账号的缓存，还标成 `fresh: true`，最长顶掉真实数据 20 分钟（`maxAgeSec`）。`importCurrentSession` 和 reclaim 路径同理。
+
+  修法是给捕获定归属：`AccountVaultFile.lastCredentialChangeAt` 记下"活跃身份上一次换成另一个账号"的时刻（毫秒），`StatuslineUsageReader` 只采信 `captured_at` 晚于它的捕获，早的一律不认、退回旧缓存。所有改 `_currentId` 的地方统一走 `AccountCredentials.setCurrentId(_:)`，只有身份**真的换了**才打时间戳——同一账号的 access_token 轮换不算换人，那些捕获仍然属于它自己。`captured_at` 是秒级向下取整的，跟毫秒时刻比较有不到 1 秒的模糊带，判据用严格 `>` 让这条带子倒向"拒绝"：丢一份几秒后就会被重新渲染补上的捕获，好过把 A 的用量挂到 B 头上。
+
+  **挡不住的那一半照实说**：同一时刻有多个 Claude Code 会话、各自跑在不同账号上时（切换前启动的旧会话在内存里还持着旧凭据），它们的捕获会互相覆盖，时间戳全都是"新"的，本地无从分辨。要根治得让捕获带上身份，而身份只能从凭据推——要么把 token 材料递给 statusline 脚本，要么让脚本去读钥匙串，两条都比这个 bug 本身更糟，所以不做。
+
+**2. 状态分类从来没看过 7d 窗口。** `StateClassifier.classifyAccount` 只读 `shortWindow`，`longWindow` 在整个判定链路里没有出现过一次。7d 是独立的一条限流轴，打满了照样谁都动不了，不能因为 5h 宽裕就说这个账号可用——现场那份 `5h 11% / 7d 100%` 被判成 `sufficient`，就是这么来的。更糟的是 `isStalePastReset` 那条捷径：5h 一跨过自己的重置时刻就 `return .sufficient` 结束整个账号的判定，等于每 5 小时把"周额度已打满"这件事主动抹掉一次。
+
+  现在两个窗口分别出 `WindowVerdict`（结论 + 是哪个窗口 + 这份数字是否已知过期），账号状态取更坏的那个；`isStalePastReset` 只赦免它自己那个窗口。同时给 `UsageState` 加了独立的 `limited` 档：`>= 100%` 跟"用得比较多"是两回事，前者是现在发不出请求、必须换号或等重置。判据用 `>= 100` 而不是"接近 100"——这个数字是官方 statusline 直接给的，打满时就是整 100，不去猜 99.x 算不算满。
+
+  展示层跟着改口径：状态栏、账号行标签显示 `governing`（更坏的那个）窗口的数字，是 7d 时带 `7d ` 前缀说明换了口径；摘要行两个窗口一视同仁地带上重置倒计时（7d 以前只印一个光秃秃的百分比，`7d 100%` 和 `7d 98%` 长得几乎一样）；打满的窗口在菜单和账号窗口里补一个 `LIMIT` 标记。
+
+**3. token 轮换的丢失窗口取决于"你多久打开一次菜单"。** `reconcileCurrentAccount()` 只在展开下拉菜单和打开账号管理窗口时调用，调度 tick 从不调。Claude Code 自己轮换 token 之后（refresh_token 是一次性的，换过就作废），我们只有在用户碰菜单时才会把新凭据 `resyncIfNeeded` 进 vault；中间这段时间 vault 存的是上一代凭据，这时候切到别的账号再切回来，写回官方 item 的就是一份**已经被消费掉的 refresh_token**，Claude Code 只能报 `Login expired · Please run /login`。
+
+  现在 tick 每 10 分钟也跑一次，但带 `allowProbe: false`：**只做本地 Keychain 读比对，一个请求都不发**。README 承诺身份探针"永远不会按固定周期触发"，从 tick 里放开探针会直接违背这条。本地对不上时什么都不做——既不探测也不置空，把判断留给下一次用户主动打开菜单：refresh_token 刚被完整轮换过的当前账号在这里必然"对不上"，据此置空只会让菜单栏无缘无故变成"没有当前账号"，比保留上一次已知结论更糟。读不到官方 item（钥匙串锁着、授权被拒）同理，tick 上不据此置空，**而且会自锁**：`extractCurrentSession` 把所有失败都收成同一个 `.probeFailed`，本地分不出"item 不存在"和"钥匙串授权被拒/被取消"——后者要是每 10 分钟无人值守地重试一次，用户看到的就是每 10 分钟自己蹦出来一个钥匙串授权框，那观感跟恶意软件没区别。所以 tick 一失败就停手，直到某次用户主动打开菜单触发的 reconcile 读成功才解锁（退化成改动前的行为，不会更糟）。
+
+  **这只是收窄不是根治**：丢失窗口从"你多久开一次菜单"压到 10 分钟，但切走之后仍在运行的旧会话再刷新一次，照样会覆盖掉官方 item。真正的根治是主动续期（自己 POST token 端点，或者委托官方 CLI 去刷），两条都触及 PRODUCT.md/README 写死的边界，属于产品决策，没有单方面做——见 §5。
+
+**4. 删账号不清用量缓存。** `removeAccount` 清了账号库和凭据 item，但 `usage_cache.json` 里那条留着（真机上就攒下了一条已删账号的孤儿记录）。现在删号时连带 `UsageService.forget` + `AppScheduler.forget`（内存镜像和状态结论），启动时再按账号库 `pruneCache` 对一遍，收拾历史遗留。
+
+**5. "reset 的时候是什么时候？"**（同一次真机追问）：窗口跨过自己的重置时刻后，界面只说 `reset — awaiting fresh data`，不说是**什么时候**重置的——而那个时刻一直躺在缓存的 `resetsAt` 里，只是从没印出来过（`resetText` 只处理未来时刻，过去的一律返回 nil）。现在补了两个纯展示 helper：`MenuController.elapsedText`（"2h10m"）和 `momentText`（当天印 `14:10`，跨天印 `8/22 04:20`——一条 83 小时前重置的记录光印 "04:20" 是误导）。账号行用 `reset 2h10m ago`（不用钟点：`reset 14:10` 会被读成"14:10 才重置"），子菜单和账号窗口两个都给：`5h reset 2h10m ago (14:10) — awaiting fresh data`。
+
+**6. 到点提醒**（`ResetNotifier.swift`，同一次追问的后半句"reset 后是否自动恢复 提醒"）：菜单栏图标只反映**当前**账号，而被限流的往往恰恰是你刚切走的那个——它什么时候恢复，界面上没有任何地方会主动告诉你。现在按已知的 `resetsAt` 给系统排一条本地通知，**零网络请求**（`fireAt` 全部来自已经拿到的数据，投递交给系统）。
+
+  - **排哪些**：打满的窗口（任何长度）+ 吃紧的 7d。5h 吃紧不排——它 5 小时内自己就回来了，而且 5h 吃紧通常意味着你正开着那个账号在用；每个账号每 5 小时来一条通知是噪音不是信息。
+  - **幂等**：identifier 是 `reset|账号|窗口|resetsAt` 三元组，每次分类之后无脑重排一遍也不会堆积；窗口翻篇（`resetsAt` 变了）才算新的一条，旧的因为不在期望集合里被撤掉。已经过去的重置时刻不排——系统会当场投递，等于每次刷新弹一条陈年旧账。
+  - **权限只在真的有东西要排时才要**：没有理由在用户还没有任何吃紧账号的时候先弹一个授权框。而且每次都问系统要**当前**授权状态（`getNotificationSettings`，本身不弹任何东西），不缓存一次性布尔值——用户完全可能先拒绝、之后又在系统设置里打开，缓存 false 会让这个功能在整个进程生命周期里永久失效且毫无迹象。
+  - **用日历触发器，不用 `UNTimeIntervalNotificationTrigger`**：后者相对"排程那一刻"计时，机器睡眠期间不推进——一条 44 小时后的提醒，中间合盖睡 8 小时就晚 8 小时才弹。我们要的是一个确定的钟点。
+  - **一个快照都没有时什么都不做**：`sync` 收一个 `hasInputs`，区分"算过了、确实没有够格的窗口"（该撤就撤）和"这轮根本没算"（刚启动镜像还空着、账号库读失败）。不区分的话，任何一次空转都会把其它账号仍然有效的提醒一起撤掉，而这恰恰是最常走的那条路。
+  - **`Bundle.main.bundleIdentifier` 为 nil 时整个模块短路**：`UNUserNotificationCenter.current()` 在没有 bundle 的进程里是直接崩，不是抛错——`swift run` 跑裸二进制和单测进程都属于这种情况。
+  - 通知只能说"这个窗口应该已经重置了"，**不能说"现在 0%"**：重置后的真实用量我们照样不知道（非当前账号没有数据源），不编。
+
+回归护栏：`Tests/CoreTests/SchedulerTests.swift` 的 `LongWindowClassificationTests`（7d 参与判定、5h 重置不赦免 7d、governing 选窗）、`StatuslineUsageReaderTests` 的捕获归属四例、`VaultFileTests`（老账号库缺 `lastCredentialChangeAt` 键必须照常解码——解不出来会走 `readVaultFile` 的损坏分支，把用户整个账号库改名成 `.corrupted`）、`ResetAlertTests`（排程口径七例）、`MenuFormattingTests` 里新增的三条时间文案。
+
 ## 3. 数据流：一次典型使用周期
 
 ```
@@ -236,9 +275,11 @@ menu-ui ──▶ app-scheduler ──▶ usage-service ──▶ account-creden
 
 - **非当前账号的用量数字会冻结**（§2.2 变更的直接代价）：删除真实 usage 请求之后，任何时刻只有"当前活跃账号"能拿到新鲜数字（来自 statusline），其余账号只能看到它们最后一次是当前账号时留下的旧快照，可能是几天前的。这是用户在"多账号实时可见"与"零请求"之间明确选择零请求的结果，不是疏漏；想看某个账号的最新用量，唯一办法是切到它。
 - **`needsReauth` 现在只能被清除、不会再被设置**：早期还会在真实 401 时把这个标记置上，现在没有任何真实请求能触发 401 了，这条判定路径已随之删除（`AccountCredentials.markNeedsReauth` 整个方法已移除）。`needsReauth` 只可能被 `reconcileCurrentAccount`/`resyncIfNeeded` 在本地发现 Keychain 里 token 变了时清掉，永远不会再被置上——即便某个账号的 refresh_token 已经在服务端被吊销，界面也不会主动告诉你，只会在你切换到它、Claude Code 自己因为收到 401 而要求你重新登录时才会发现。
+- **不做主动续期，切到闲置太久的账号仍可能被要求重新登录**（§2.6 第 3 条的残留部分）：这个 app 从不调用 OAuth token 端点。vault 里存的是"上一次 reconcile 时刻"的凭据快照，而 Claude Code 会在进程外持续轮换 token（refresh_token 一次性，换过即废）。tick 每 10 分钟做一次本地同步把丢失窗口收窄了，但切走之后仍在运行的旧会话再刷新一次，照样会让我们手里那份变成废票——切回去时 Claude Code 就报 `Login expired · Please run /login`。此时的正常做法是照常 `/login`，然后点一次「Import Current Session」，app 会通过身份探针把它认领回同一个账号（不会多出一条重复账号）。
+  参考实现里两条路都有人走：`claude-swap` 直接 POST `platform.claude.com/v1/oauth/token`（官方 client_id、`invalid_grant` 即隔离该账号、切换前先"freshen"目标凭据、写入时持有 Claude Code 自己的凭据锁避免与刷新交错）；`CodexBar` 的 Claude 路径是"委托刷新"，不自己发 token 请求，而是唤起 `claude` CLI 让官方客户端自己去刷、再观察钥匙串有没有变。前者违背 README 明写的"不重实现 OAuth 协议 / 不做自动批量刷新"，后者不伪造任何东西但只救得了**当前账号**（要覆盖闲置账号得"切过去→touch→切回来"，反复改动 live keychain 还会跟正在跑的会话抢）。两条都是产品边界决策，等你定。
 - **`AccountSecret` 里的 `expiresAt` 不做本地过期主动踢出**：这个时间戳是导入时刻的快照，而 Keychain 里的 token 会被 Claude Code 在进程外持续刷新，本地快照很快就是错的；用它做过期判断会误杀仍然有效的账号。
 - **`autoSwitchEnabled`/`autoSwitchThreshold` 是 V2 预留 gate，MVP 恒为 `false`**：不会自动切号，用量吃紧只影响状态栏文字加 `!`，切换动作必须用户手动点。
-- **额度用尽没有系统通知**：change.yaml 的 scope.exclude 里"额度用尽系统通知"本来就标了 V2，当前没有 `UNUserNotificationCenter` 推送。用量吃紧目前只能靠状态栏的 `!` 后缀主动看到，或展开下拉菜单里对应账号的子菜单——每条用量条右侧都带 `↻ Xh Ym` 重置倒计时（`MenuController.resetText`），信息是有的，只是被动展示、不会主动弹出来提醒你。要不要加主动通知，等你决定。
+- **通知只覆盖"窗口该重置了"，不覆盖"你快用完了"**（§2.6 第 6 条）：现在会在打满的窗口 / 吃紧的 7d 到达 `resetsAt` 时弹一条本地通知，但**没有**"用到 80% 了"这类事前提醒——那需要对非当前账号做持续监测，而非当前账号本来就没有数据源。用量吃紧仍然只能靠状态栏的 `!`/`!!` 后缀，或展开菜单看那条 `↻ Xh Ym` 倒计时。
 - **`xspec/xf/modules/spec.md` 的 27 条 AC 未逐条勾选**：多数是行为级验收标准（需要真机操作 Claude Code + 观察菜单），当前只有纯逻辑单元测试覆盖，勾选需要真机走查，不在本轮范围内。
 - **statusline 数据源已全链路接通**：`scripts/statusline-probe.sh` 已接入 `~/.claude/statusline-command.sh`（见 §2.2），当前账号在 Claude Code 里正常对话后会自然产生新鲜捕获。仍然存在的限制：只覆盖**当前活跃账号**（statusline payload 本身没有账号标识，见架构限制）；只对 Claude.ai Pro/Max 订阅生效，且要等本次会话第一次 API 响应之后才会出现 `rate_limits` 字段（免费版或全新会话在此之前统计信息本来就不存在，不是接入出了问题）。
 - **「Token Reset」显示需求仍待澄清**：还没有给出具体定义，尚未实现，等你说明后再评估落地方式。
